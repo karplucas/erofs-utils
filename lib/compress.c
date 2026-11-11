@@ -2272,7 +2272,7 @@ static int z_erofs_build_compr_cfgs(struct erofs_importer *im,
 			.lz4 = {
 				.max_distance =
 					cpu_to_le16(sbi->lz4.max_distance),
-				.max_pclusterblks = im->params->pclusterblks_max,
+				.max_pclusterblks = cpu_to_le16(sbi->lz4.max_pclusterblks),
 			}
 		};
 
@@ -2434,6 +2434,7 @@ int z_erofs_compress_init(struct erofs_importer *im)
 		}
 	} else {
 		sbi->available_compr_algs = available_compr_algs;
+		sbi->lz4.max_pclusterblks = params->pclusterblks_max;
 		sbi->lzma.dict_size = max_dict_size[Z_EROFS_COMPRESSION_LZMA];
 		sbi->zstd.window_size = max_dict_size[Z_EROFS_COMPRESSION_ZSTD];
 
@@ -2509,9 +2510,55 @@ int z_erofs_compress_exit(struct erofs_sb_info *sbi)
 	return 0;
 }
 
+static int z_erofs_rebuild_copy_data(struct erofs_sb_info *dst,
+		struct erofs_inode *inode, struct list_head *extents,
+		erofs_off_t total)
+{
+	struct erofs_sb_info *src = inode->sbi;
+	struct erofs_buffer_head *bh = NULL;
+	struct z_erofs_extent_item *ei;
+	erofs_off_t pos = 0;
+	unsigned int bs = erofs_blksiz(dst);
+	int err = 0;
+
+	if (total) {
+		bh = erofs_balloc(dst->bmgr, DATA, total, 0);
+		if (IS_ERR(bh))
+			return PTR_ERR(bh);
+		erofs_mapbh(NULL, bh->block);
+		pos = erofs_btell(bh, false);
+	}
+
+	list_for_each_entry(ei, extents, list) {
+		unsigned int off, len = ei->e.inlined ? 0 : ei->e.plen;
+
+		for (off = 0; off < len; off += bs) {
+			char buf[EROFS_MAX_BLOCK_SIZE];
+
+			err = erofs_dev_read(src, ei->e.device_id, buf,
+					     ei->e.pstart + off, bs);
+			if (err)
+				goto out;
+			err = erofs_dev_write(dst, 0, buf, pos + off, bs);
+			if (err)
+				goto out;
+		}
+		ei->e.pstart = pos;
+		ei->e.device_id = 0;
+		pos += len;
+	}
+	inode->u.i_blocks = erofs_blknr(dst, total);
+	erofs_dbg("copied compressed data for %s (%llu bytes)",
+		  inode->i_srcpath, total | 0ULL);
+out:
+	if (bh)
+		erofs_bdrop(bh, !!err);
+	return err;
+}
+
 static int z_erofs_rebuild_load_extents(struct erofs_rebuild_params *params,
 		struct erofs_inode *inode, struct list_head *extents,
-		bool *consecutive)
+		bool *consecutive, erofs_off_t *total)
 {
 	struct erofs_sb_info *dst_sbi = params->mergeroot->sbi;
 	struct erofs_sb_info *sbi = inode->sbi;
@@ -2521,6 +2568,7 @@ static int z_erofs_rebuild_load_extents(struct erofs_rebuild_params *params,
 	};
 	struct z_erofs_extent_item *ei;
 	erofs_off_t pend = EROFS_NULL_ADDR;
+	bool full = params->datamode == EROFS_REBUILD_DATA_FULL;
 	int err, device_id = -1;
 
 	if (sbi->blkszbits != dst_sbi->blkszbits) {
@@ -2537,6 +2585,15 @@ static int z_erofs_rebuild_load_extents(struct erofs_rebuild_params *params,
 		if (err)
 			goto out;
 
+		/* Encoded extents may start or end within a block. */
+		if (full && inode->datalayout == EROFS_INODE_COMPRESSED_FULL &&
+		    (inode->z_advise & Z_EROFS_ADVISE_EXTENTS)) {
+			erofs_err("%s: encoded extents are unsupported in full-data rebuilds",
+				  inode->i_srcpath);
+			err = -EOPNOTSUPP;
+			goto out;
+		}
+
 		mdev = (struct erofs_map_dev) {
 			.m_deviceid = map.m_deviceid,
 			.m_pa = map.m_pa,
@@ -2545,7 +2602,8 @@ static int z_erofs_rebuild_load_extents(struct erofs_rebuild_params *params,
 		if (err)
 			goto out;
 
-		if (params->force_omit_fsmeta && (map.m_flags & EROFS_MAP_MAPPED) &&
+		if (!full && params->force_omit_fsmeta &&
+		    (map.m_flags & EROFS_MAP_MAPPED) &&
 		    !(map.m_flags & (EROFS_MAP_META | __EROFS_MAP_FRAGMENT)) &&
 		    !mdev.m_deviceid) {
 			erofs_err("%s: file data refers to the source primary device",
@@ -2607,17 +2665,32 @@ static int z_erofs_rebuild_load_extents(struct erofs_rebuild_params *params,
 				.raw = raw,
 				.inlined = false,
 			};
-			ei->e.device_id += sbi->dev - params->force_omit_fsmeta;
-			if (pend != EROFS_NULL_ADDR &&
-			    (pend != ei->e.pstart || device_id != ei->e.device_id))
+			if (full) {
+				*total += ei->e.plen;
+			} else {
+				ei->e.device_id += sbi->dev - params->force_omit_fsmeta;
+				if (pend != EROFS_NULL_ADDR &&
+				    (pend != ei->e.pstart || device_id != ei->e.device_id))
+					*consecutive = false;
+				pend = ei->e.pstart + ei->e.plen;
+				device_id = ei->e.device_id;
+			}
+			if (ei->e.partial) {
+				erofs_sb_set_dedupe(dst_sbi);
 				*consecutive = false;
-			pend = ei->e.pstart + ei->e.plen;
-			device_id = ei->e.device_id;
+			}
 		}
 
 		if (!raw) {
 			ei->e.algofmt = map.m_algorithmformat;
 			if (!(dst_sbi->available_compr_algs & (1 << ei->e.algofmt))) {
+				err = -EOPNOTSUPP;
+				goto err_free_ei;
+			}
+			if (ei->e.algofmt == Z_EROFS_COMPRESSION_LZ4 &&
+			    map.m_plen > erofs_pos(dst_sbi, dst_sbi->lz4.max_pclusterblks)) {
+				erofs_err("%s: LZ4 pcluster exceeds destination limit of %u blocks",
+					  inode->i_srcpath, dst_sbi->lz4.max_pclusterblks);
 				err = -EOPNOTSUPP;
 				goto err_free_ei;
 			}
@@ -2666,20 +2739,32 @@ static void z_erofs_rebuild_free_extents(struct list_head *extents)
 int z_erofs_rebuild_load_metadata(struct erofs_rebuild_params *params,
 				  struct erofs_inode *inode)
 {
+	struct erofs_sb_info *dst_sbi = params->mergeroot->sbi;
 	struct erofs_sb_info *sbi = inode->sbi;
+	bool full = params->datamode == EROFS_REBUILD_DATA_FULL;
 	bool consecutive = true;
+	erofs_off_t total = 0;
 	LIST_HEAD(extents);
 	int err;
 
 	err = z_erofs_rebuild_load_extents(params, inode, &extents,
-					  &consecutive);
+					  &consecutive, &total);
 	if (err)
 		goto out;
+	if (full) {
+		err = z_erofs_rebuild_copy_data(dst_sbi, inode, &extents, total);
+		if (err)
+			goto out;
+		inode->z_advise &= Z_EROFS_ADVISE_INTERLACED_PCLUSTER |
+				   Z_EROFS_ADVISE_INLINE_PCLUSTER;
+		inode->sbi = dst_sbi;
+	}
 	/* z_tailextent_headlcn shares storage with fragment_size. */
 	inode->fragment_size = 0;
 	inode->fragmentoff = 0;
 	inode->z_lclusterbits = sbi->blkszbits;
 	err = z_erofs_prepare_layout(inode, &extents, consecutive, false);
+	inode->sbi = sbi;
 out:
 	if (err) {
 		free(inode->idata);

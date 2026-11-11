@@ -344,14 +344,6 @@ err:
 	return ret;
 }
 
-static int erofs_rebuild_write_blob_index(struct erofs_rebuild_params *params,
-					  struct erofs_inode *inode)
-{
-	if (is_inode_layout_compression(inode))
-		return z_erofs_rebuild_load_metadata(params, inode);
-	return erofs_rebuild_load_chunk_index(params, inode);
-}
-
 static int erofs_rebuild_write_full_data(struct erofs_inode *inode)
 {
 	struct erofs_sb_info *src_sbi = inode->sbi;
@@ -409,10 +401,6 @@ static int erofs_rebuild_write_full_data(struct erofs_inode *inode)
 		erofs_err("chunk-based files not yet supported: %s",
 			  inode->i_srcpath);
 		err = -EOPNOTSUPP;
-	} else if (is_inode_layout_compression(inode)) {
-		erofs_err("compressed files not yet supported: %s",
-			  inode->i_srcpath);
-		err = -EOPNOTSUPP;
 	}
 	return err;
 }
@@ -458,10 +446,12 @@ static int erofs_rebuild_update_inode(struct erofs_rebuild_params *params,
 			inode->u.i_blkaddr = EROFS_NULL_ADDR;
 			break;
 		}
-		if (datamode == EROFS_REBUILD_DATA_BLOB_INDEX)
-			err = erofs_rebuild_write_blob_index(params, inode);
-		else if (datamode == EROFS_REBUILD_DATA_RESVSP)
+		if (datamode == EROFS_REBUILD_DATA_RESVSP)
 			inode->datasource = EROFS_INODE_DATA_SOURCE_RESVSP;
+		else if (is_inode_layout_compression(inode))
+			err = z_erofs_rebuild_load_metadata(params, inode);
+		else if (datamode == EROFS_REBUILD_DATA_BLOB_INDEX)
+			err = erofs_rebuild_load_chunk_index(params, inode);
 		else if (datamode == EROFS_REBUILD_DATA_FULL)
 			err = erofs_rebuild_write_full_data(inode);
 		else
@@ -661,7 +651,7 @@ int erofs_rebuild_load_tree(struct erofs_rebuild_params *params)
 		return ret;
 	}
 
-	if (params->datamode == EROFS_REBUILD_DATA_BLOB_INDEX) {
+	if (params->datamode != EROFS_REBUILD_DATA_RESVSP) {
 		if (erofs_sb_has_ztailpacking(sbi))
 			erofs_sb_set_ztailpacking(dst_sbi);
 		if (erofs_sb_has_dedupe(sbi))
