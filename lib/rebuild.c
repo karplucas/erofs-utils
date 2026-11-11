@@ -347,9 +347,6 @@ err:
 static int erofs_rebuild_write_blob_index(struct erofs_rebuild_params *params,
 					  struct erofs_inode *inode)
 {
-	int z_erofs_rebuild_load_metadata(struct erofs_rebuild_params *params,
-					  struct erofs_inode *inode);
-
 	if (is_inode_layout_compression(inode))
 		return z_erofs_rebuild_load_metadata(params, inode);
 	return erofs_rebuild_load_chunk_index(params, inode);

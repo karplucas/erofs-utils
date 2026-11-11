@@ -2509,8 +2509,9 @@ int z_erofs_compress_exit(struct erofs_sb_info *sbi)
 	return 0;
 }
 
-int z_erofs_rebuild_load_metadata(struct erofs_rebuild_params *params,
-				  struct erofs_inode *inode)
+static int z_erofs_rebuild_load_extents(struct erofs_rebuild_params *params,
+		struct erofs_inode *inode, struct list_head *extents,
+		bool *consecutive)
 {
 	struct erofs_sb_info *dst_sbi = params->mergeroot->sbi;
 	struct erofs_sb_info *sbi = inode->sbi;
@@ -2518,10 +2519,8 @@ int z_erofs_rebuild_load_metadata(struct erofs_rebuild_params *params,
 		.buf = __EROFS_BUF_INITIALIZER,
 		.m_la = 0,
 	};
-	struct z_erofs_extent_item *ei, *n;
+	struct z_erofs_extent_item *ei;
 	erofs_off_t pend = EROFS_NULL_ADDR;
-	bool consecutive = true;
-	LIST_HEAD(extents);
 	int err, device_id = -1;
 
 	if (sbi->blkszbits != dst_sbi->blkszbits) {
@@ -2536,7 +2535,7 @@ int z_erofs_rebuild_load_metadata(struct erofs_rebuild_params *params,
 
 		err = erofs_map_blocks(inode, &map, EROFS_GET_BLOCKS_FIEMAP);
 		if (err)
-			goto err_out;
+			goto out;
 
 		mdev = (struct erofs_map_dev) {
 			.m_deviceid = map.m_deviceid,
@@ -2544,7 +2543,7 @@ int z_erofs_rebuild_load_metadata(struct erofs_rebuild_params *params,
 		};
 		err = erofs_map_dev(sbi, &mdev);
 		if (err)
-			goto err_out;
+			goto out;
 
 		if (params->force_omit_fsmeta && (map.m_flags & EROFS_MAP_MAPPED) &&
 		    !(map.m_flags & (EROFS_MAP_META | __EROFS_MAP_FRAGMENT)) &&
@@ -2552,7 +2551,7 @@ int z_erofs_rebuild_load_metadata(struct erofs_rebuild_params *params,
 			erofs_err("%s: file data refers to the source primary device",
 				  inode->i_srcpath);
 			err = -EINVAL;
-			goto err_out;
+			goto out;
 		}
 
 		raw = (map.m_algorithmformat >= Z_EROFS_COMPRESSION_MAX);
@@ -2560,7 +2559,7 @@ int z_erofs_rebuild_load_metadata(struct erofs_rebuild_params *params,
 		ei = malloc(sizeof(*ei));
 		if (!ei) {
 			err = -ENOMEM;
-			goto err_out;
+			goto out;
 		}
 
 		if (map.m_flags & __EROFS_MAP_FRAGMENT) {
@@ -2571,16 +2570,21 @@ int z_erofs_rebuild_load_metadata(struct erofs_rebuild_params *params,
 //			inode->fragment_size = map.m_llen;
 //			DBG_BUGON(inode->fragmentoff != map.m_pa);
 		} else if (map.m_flags & EROFS_MAP_META) {
+			void *data;
+
 			DBG_BUGON(inode->idata_size != map.m_plen);
+			data = erofs_read_metabuf(&map.buf, sbi, map.m_pa,
+						  erofs_inode_in_metabox(inode));
+			if (IS_ERR(data)) {
+				err = PTR_ERR(data);
+				goto err_free_ei;
+			}
 			inode->idata = malloc(inode->idata_size);
 			if (!inode->idata) {
 				err = -ENOMEM;
 				goto err_free_ei;
 			}
-			err = erofs_dev_read(sbi, 0, inode->idata, mdev.m_pa,
-					     inode->idata_size);
-			if (err)
-				goto err_free_ei;
+			memcpy(inode->idata, data, inode->idata_size);
 			ei->e = (struct z_erofs_inmem_extent) {
 				.length = map.m_llen,
 				.plen = erofs_blksiz(sbi),
@@ -2598,14 +2602,15 @@ int z_erofs_rebuild_load_metadata(struct erofs_rebuild_params *params,
 				.length = map.m_llen,
 				.plen = map.m_plen,
 				.pstart = mdev.m_pa,
-				.device_id = sbi->dev + mdev.m_deviceid - params->force_omit_fsmeta,
+				.device_id = mdev.m_deviceid,
 				.partial = map.m_flags & EROFS_MAP_PARTIAL_REF,
 				.raw = raw,
 				.inlined = false,
 			};
-			if (pend != EROFS_NULL_ADDR && (pend != ei->e.pstart ||
-						device_id != ei->e.device_id))
-				consecutive = false;
+			ei->e.device_id += sbi->dev - params->force_omit_fsmeta;
+			if (pend != EROFS_NULL_ADDR &&
+			    (pend != ei->e.pstart || device_id != ei->e.device_id))
+				*consecutive = false;
 			pend = ei->e.pstart + ei->e.plen;
 			device_id = ei->e.device_id;
 		}
@@ -2635,23 +2640,51 @@ int z_erofs_rebuild_load_metadata(struct erofs_rebuild_params *params,
 			}
 		}
 		init_list_head(&ei->list);
-		list_add_tail(&ei->list, &extents);
+		list_add_tail(&ei->list, extents);
 		map.m_la += map.m_llen;
 	}
-	inode->z_lclusterbits = sbi->blkszbits;
-	err = z_erofs_prepare_layout(inode, &extents, consecutive, false);
-	if (err)
-		goto err_out;
-	return 0;
+	err = 0;
+	goto out;
 
 err_free_ei:
 	free(ei);
-err_out:
-	free(inode->idata);
-	inode->idata = NULL;
-	list_for_each_entry_safe(ei, n, &extents, list) {
+out:
+	erofs_put_metabuf(&map.buf);
+	return err;
+}
+
+static void z_erofs_rebuild_free_extents(struct list_head *extents)
+{
+	struct z_erofs_extent_item *ei, *n;
+
+	list_for_each_entry_safe(ei, n, extents, list) {
 		list_del(&ei->list);
 		free(ei);
+	}
+}
+
+int z_erofs_rebuild_load_metadata(struct erofs_rebuild_params *params,
+				  struct erofs_inode *inode)
+{
+	struct erofs_sb_info *sbi = inode->sbi;
+	bool consecutive = true;
+	LIST_HEAD(extents);
+	int err;
+
+	err = z_erofs_rebuild_load_extents(params, inode, &extents,
+					  &consecutive);
+	if (err)
+		goto out;
+	/* z_tailextent_headlcn shares storage with fragment_size. */
+	inode->fragment_size = 0;
+	inode->fragmentoff = 0;
+	inode->z_lclusterbits = sbi->blkszbits;
+	err = z_erofs_prepare_layout(inode, &extents, consecutive, false);
+out:
+	if (err) {
+		free(inode->idata);
+		inode->idata = NULL;
+		z_erofs_rebuild_free_extents(&extents);
 	}
 	return err;
 }

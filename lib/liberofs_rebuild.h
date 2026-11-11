@@ -17,6 +17,9 @@ struct erofs_rebuild_params {
 	bool force_omit_fsmeta;	/* reject data references to the primary device */
 };
 
+int z_erofs_rebuild_load_metadata(struct erofs_rebuild_params *params,
+				 struct erofs_inode *inode);
+
 struct erofs_dentry *erofs_rebuild_get_dentry(struct erofs_inode *pwd,
 		char *path, bool aufs, bool *whout, bool *opq, bool to_head);
 
