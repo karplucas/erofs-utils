@@ -81,6 +81,14 @@ struct erofs_sb_lz4_info {
 	u16 max_pclusterblks;
 };
 
+struct erofs_sb_lzma_info {
+	u32 dict_size;
+};
+
+struct erofs_sb_zstd_info {
+	u32 window_size;
+};
+
 struct erofs_xattr_prefix_item {
 	struct erofs_xattr_long_prefix *prefix;
 	u8 infix_len;
@@ -95,6 +103,8 @@ struct erofs_chunkmgr;
 
 struct erofs_sb_info {
 	struct erofs_sb_lz4_info lz4;
+	struct erofs_sb_lzma_info lzma;
+	struct erofs_sb_zstd_info zstd;
 	struct erofs_device_info *devs, dif0;
 
 	u64 total_blocks;

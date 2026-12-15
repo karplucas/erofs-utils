@@ -616,6 +616,32 @@ static int z_erofs_load_lz4_config(struct erofs_sb_info *sbi,
 	return 0;
 }
 
+static int z_erofs_load_lzma_config(struct erofs_sb_info *sbi,
+				   const struct z_erofs_lzma_cfgs *lzma,
+				   int size)
+{
+	u32 dict_size;
+
+	if (size < sizeof(*lzma) || lzma->format)
+		return -EINVAL;
+	dict_size = le32_to_cpu(lzma->dict_size);
+	if (dict_size < 4096 || dict_size > Z_EROFS_LZMA_MAX_DICT_SIZE)
+		return -EINVAL;
+	sbi->lzma.dict_size = dict_size;
+	return 0;
+}
+
+static int z_erofs_load_zstd_config(struct erofs_sb_info *sbi,
+				   const struct z_erofs_zstd_cfgs *zstd,
+				   int size)
+{
+	if (size < sizeof(*zstd) || zstd->format ||
+	    zstd->windowlog > ilog2(Z_EROFS_ZSTD_MAX_DICT_SIZE) - 10)
+		return -EINVAL;
+	sbi->zstd.window_size = 1U << (zstd->windowlog + 10);
+	return 0;
+}
+
 int z_erofs_parse_cfgs(struct erofs_sb_info *sbi, struct erofs_super_block *dsb)
 {
 	unsigned int algs, alg;
@@ -649,6 +675,10 @@ int z_erofs_parse_cfgs(struct erofs_sb_info *sbi, struct erofs_super_block *dsb)
 		ret = 0;
 		if (alg == Z_EROFS_COMPRESSION_LZ4)
 			ret = z_erofs_load_lz4_config(sbi, dsb, data, size);
+		else if (alg == Z_EROFS_COMPRESSION_LZMA)
+			ret = z_erofs_load_lzma_config(sbi, data, size);
+		else if (alg == Z_EROFS_COMPRESSION_ZSTD)
+			ret = z_erofs_load_zstd_config(sbi, data, size);
 		else if (alg == Z_EROFS_COMPRESSION_DEFLATE)
 			ret = z_erofs_load_deflate_config(sbi, dsb, data, size);
 		free(data);

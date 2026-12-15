@@ -2294,9 +2294,7 @@ static int z_erofs_build_compr_cfgs(struct erofs_importer *im,
 		} __packed lzmaalg = {
 			.size = cpu_to_le16(sizeof(struct z_erofs_lzma_cfgs)),
 			.lzma = {
-				.dict_size = cpu_to_le32(
-					max_dict_size
-						[Z_EROFS_COMPRESSION_LZMA]),
+				.dict_size = cpu_to_le32(sbi->lzma.dict_size),
 			}
 		};
 
@@ -2342,8 +2340,7 @@ static int z_erofs_build_compr_cfgs(struct erofs_importer *im,
 		} __packed zalg = {
 			.size = cpu_to_le16(sizeof(struct z_erofs_zstd_cfgs)),
 			.z = {
-				.windowlog =
-					ilog2(max_dict_size[Z_EROFS_COMPRESSION_ZSTD]) - 10,
+				.windowlog = ilog2(sbi->zstd.window_size) - 10,
 			}
 		};
 
@@ -2427,8 +2424,18 @@ int z_erofs_compress_init(struct erofs_importer *im)
 				  params->pclusterblks_max);
 			return -EOPNOTSUPP;
 		}
+		if (max_dict_size[Z_EROFS_COMPRESSION_LZMA] > sbi->lzma.dict_size) {
+			erofs_err("LZMA dictionary size cannot increase on incremental builds");
+			return -EOPNOTSUPP;
+		}
+		if (max_dict_size[Z_EROFS_COMPRESSION_ZSTD] > sbi->zstd.window_size) {
+			erofs_err("Zstandard window size cannot increase on incremental builds");
+			return -EOPNOTSUPP;
+		}
 	} else {
 		sbi->available_compr_algs = available_compr_algs;
+		sbi->lzma.dict_size = max_dict_size[Z_EROFS_COMPRESSION_LZMA];
+		sbi->zstd.window_size = max_dict_size[Z_EROFS_COMPRESSION_ZSTD];
 
 		erofs_sb_set_lz4_0padding(sbi);
 		if (available_compr_algs & ~(1 << Z_EROFS_COMPRESSION_LZ4))
@@ -2606,6 +2613,23 @@ int z_erofs_rebuild_load_metadata(struct erofs_rebuild_params *params,
 		if (!raw) {
 			ei->e.algofmt = map.m_algorithmformat;
 			if (!(dst_sbi->available_compr_algs & (1 << ei->e.algofmt))) {
+				err = -EOPNOTSUPP;
+				goto err_free_ei;
+			}
+			/* The encoded data retains the source decoder requirements. */
+			if (ei->e.algofmt == Z_EROFS_COMPRESSION_LZMA &&
+			    sbi->lzma.dict_size > dst_sbi->lzma.dict_size) {
+				erofs_err("%s: source LZMA dictionary size %u exceeds destination limit of %u bytes",
+					  inode->i_srcpath, sbi->lzma.dict_size,
+					  dst_sbi->lzma.dict_size);
+				err = -EOPNOTSUPP;
+				goto err_free_ei;
+			}
+			if (ei->e.algofmt == Z_EROFS_COMPRESSION_ZSTD &&
+			    sbi->zstd.window_size > dst_sbi->zstd.window_size) {
+				erofs_err("%s: source Zstandard window size %u exceeds destination limit of %u bytes",
+					  inode->i_srcpath, sbi->zstd.window_size,
+					  dst_sbi->zstd.window_size);
 				err = -EOPNOTSUPP;
 				goto err_free_ei;
 			}
