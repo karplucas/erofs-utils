@@ -516,7 +516,10 @@ automatically enters rebuild mode. The behavior is controlled by the
 .B \-\-clean
 or
 .B \-\-incremental
-options, which determine how file data is handled:
+options, which determine how file data is handled.
+When reusing compressed data, the destination must advertise an LZMA
+dictionary or Zstandard window at least as large as the source image's
+setting for the reused algorithm.
 .RS 1.2i
 .TP
 .I Default mode (blob index)
